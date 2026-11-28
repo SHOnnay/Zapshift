@@ -9,29 +9,46 @@ const crypto = require('crypto');
 const admin = require('firebase-admin');
 const Stripe = require('stripe');
 
-const app = express();
 const port = process.env.PORT || 3000;
 
 // ---------------------------------------------------------------------------
 // Required env vars — fail fast on boot instead of crashing on first request
 // ---------------------------------------------------------------------------
+// On Vercel, process.exit() turns every request into an opaque
+// FUNCTION_INVOCATION_FAILED, so record config problems and report them
+// from /health instead of killing the process.
 const REQUIRED_ENV = ['DB_USER', 'DB_PASSWORD', 'STRIPE_SECRET', 'FB_SERVICE_KEY', 'SITE_DOMAIN'];
-for (const key of REQUIRED_ENV) {
-    if (!process.env[key]) {
-        console.error(`Missing required env var: ${key}`);
-        process.exit(1);
-    }
-}
+const configErrors = REQUIRED_ENV
+    .filter((key) => !process.env[key])
+    .map((key) => `Missing required env var: ${key}`);
 
-const stripe = Stripe(process.env.STRIPE_SECRET);
+const stripe = process.env.STRIPE_SECRET ? Stripe(process.env.STRIPE_SECRET) : null;
 
 // ---------------------------------------------------------------------------
 // Firebase Admin
 // ---------------------------------------------------------------------------
-const serviceAccount = JSON.parse(Buffer.from(process.env.FB_SERVICE_KEY, 'base64').toString('utf8'));
-if (!admin.apps.length) {
-    admin.initializeApp({ credential: admin.credential.cert(serviceAccount) });
+if (process.env.FB_SERVICE_KEY) {
+    try {
+        const serviceAccount = JSON.parse(Buffer.from(process.env.FB_SERVICE_KEY, 'base64').toString('utf8'));
+        if (!admin.apps.length) {
+            admin.initializeApp({ credential: admin.credential.cert(serviceAccount) });
+        }
+    } catch (err) {
+        configErrors.push(`FB_SERVICE_KEY is not valid base64-encoded service-account JSON: ${err.message}`);
+    }
 }
+configErrors.forEach((msg) => console.error(msg));
+
+const app = express();
+app.set('trust proxy', 1); // Vercel sits behind a proxy; needed for rate limiting by client IP
+
+// Health check runs before the DB gate so a broken config or DB is visible.
+app.get('/health', (req, res) => {
+    if (configErrors.length) {
+        return res.status(500).send({ status: 'misconfigured', service: 'zap-shift-server', errors: configErrors });
+    }
+    res.send({ status: 'ok', service: 'zap-shift-server', db: dbHandle ? 'connected' : 'not yet connected' });
+});
 
 // ---------------------------------------------------------------------------
 // Mongo — single cached connection, reused across warm serverless invocations
@@ -63,6 +80,9 @@ function getDb() {
 // Gate every request behind a ready DB connection instead of registering
 // routes inside an async IIFE (which races cold starts).
 app.use(async (req, res, next) => {
+    if (configErrors.length) {
+        return res.status(503).send({ message: 'Service misconfigured; see /health' });
+    }
     try {
         await getDb();
         next();
@@ -657,8 +677,7 @@ app.get('/trackings/:trackingId/logs', verifyFBToken, asyncHandler(async (req, r
 // ---------------------------------------------------------------------------
 // Health / root
 // ---------------------------------------------------------------------------
-app.get('/health', (req, res) => res.send({ status: 'ok', service: 'zap-shift-server' }));
-app.get('/', (req, res) => res.send('Zap is shifting to a new domain!'));
+app.get('/',(req, res) => res.send('Zap is shifting to a new domain!'));
 
 // ---------------------------------------------------------------------------
 // 404 + centralized error handler
